@@ -21,7 +21,7 @@ Workflow
   Cleaning (paper Sec. 3a, Fig. 3)
     4. Remove values at/above a plausibility ceiling
     5. Temporal sequence analysis: neighborhood anomaly (Eq. 1); flagged points
-       are REPLACED by the mean of their nearest neighbors (at least one on
+       are REPLACED by the median of their nearest neighbors (at least one on
        each side required).
     6. Oscillation filter; points above the threshold are REMOVED. The paper
        used the rolling std; the default here is the rolling point-to-point
@@ -56,8 +56,18 @@ Status of the generalization
   Paper methods remain available for comparison: --anomaly-threshold,
   --rolling-std-threshold, --calibration linear|piecewise|low_bias_linear.
 
+  Clock check (diagnostic only)
+    Before cleaning, the 3D-PAWS series is slid against the reference in
+    5-minute steps to confirm the two clocks agree. It only catches hour-scale
+    errors (wrong time zone / DST setting); the data are never shifted. A few
+    minutes either way is within the resolution of the check, and the
+    3D-PAWS onset response lag is a sensor characteristic, not a clock error.
+
 Usage
 -----
+  Step-by-step notebook (same functions, every stage shown):
+    pm25_3dpaws_pipeline_general.ipynb
+
   # Synthetic data:
   python pm25_3dpaws_pipeline_general.py --demo
 
@@ -87,8 +97,6 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 import matplotlib
-
-matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 # ---------------------------------------------------------------------------
@@ -527,23 +535,49 @@ def clean_instrument(grid, cfg, interval):
 # Alignment and difference metrics
 # ---------------------------------------------------------------------------
 
-def estimate_time_lag(inst, ref, max_lag_min=180, step_min=5):
-    """Find the shift of the 3D-PAWS series that best correlates with the
-    reference. A best lag near +/-60 min means one dataset's time zone or DST
-    setting is probably wrong. Positive lag = 3D-PAWS timestamps would need to
-    move LATER to match."""
+CLOCK_MAX_OFFSET_MIN = 30   # a best shift this large suggests a time zone / DST error
+CLOCK_MIN_R = 0.3           # below this the check cannot tell anything
+
+
+def estimate_time_lag(inst, ref, ceiling=None, max_lag_min=180, step_min=5):
+    """Clock check (diagnostic only; nothing is shifted). Slides the 3D-PAWS
+    series against the reference in `step_min` steps and correlates them at
+    each shift. Positive = 3D-PAWS features appear LATER than the
+    reference's (the same convention as the event table).
+
+    3D-PAWS values at or above `ceiling` are left out first: a few hundred
+    readings in the thousands (a sensor fault the reference does not share)
+    otherwise dominate the correlation, which then collapses to ~0 at every
+    shift and makes the "best" shift meaningless.
+
+    Returns (result dict, Series of r by shift in minutes). The verdict is
+      "agree"         best shift within +/-CLOCK_MAX_OFFSET_MIN minutes
+      "offset"        best shift larger: check --tz / --ref-tz
+      "inconclusive"  correlation too weak at every shift to judge
+    Only hour-scale errors are detectable; a few minutes is within noise."""
+    if ceiling is not None:
+        inst = inst[inst < ceiling]
     a = inst.resample("1min").mean().rolling(15, min_periods=5, center=True).mean()
     b = ref.resample("1min").mean()
     out = {}
     for lag in range(-max_lag_min, max_lag_min + 1, step_min):
-        j = pd.concat([a.shift(freq=f"{lag}min"), b], axis=1, sort=True).dropna()
+        # moving 3D-PAWS EARLIER by `lag` lines it up if it runs `lag` late
+        j = pd.concat([a.shift(freq=f"{-lag}min"), b], axis=1, sort=True).dropna()
         if len(j) > 100:
             out[lag] = j.corr().iloc[0, 1]
-    r = pd.Series(out)
+    r = pd.Series(out, dtype=float).dropna()
     if r.empty:
-        return {"best_lag_min": 0, "r_best": np.nan, "r_at_zero": np.nan}
-    return {"best_lag_min": int(r.idxmax()), "r_best": float(r.max()),
-            "r_at_zero": float(r.get(0, np.nan))}
+        return ({"best_lag_min": 0, "r_best": np.nan, "r_at_zero": np.nan,
+                 "verdict": "inconclusive"}, r)
+    best, r_best = int(r.idxmax()), float(r.max())
+    if r_best < CLOCK_MIN_R:
+        verdict = "inconclusive"
+    elif abs(best) >= CLOCK_MAX_OFFSET_MIN:
+        verdict = "offset"
+    else:
+        verdict = "agree"
+    return ({"best_lag_min": best, "r_best": r_best,
+             "r_at_zero": float(r.get(0, np.nan)), "verdict": verdict}, r)
 
 
 def align(inst, ref, tolerance):
@@ -877,8 +911,13 @@ def _zero_floor(fig):
 
 
 def _save(fig, path):
+    """Write the figure to `path` and close it. With path=None the figure is
+    left open, so a notebook displays it inline (exactly once: nothing is
+    returned for the notebook to display a second time)."""
     _zero_floor(fig)
     fig.tight_layout()
+    if path is None:
+        return
     fig.savefig(path, dpi=150)
     plt.close(fig)
 
@@ -1085,7 +1124,7 @@ def plot_workflow(ref, stages, calibrated, cfg, models, cal_kind, title, path):
     panels = [
         (f"1. Raw 3D-PAWS (values ≥{cfg.outlier_ceiling:g} removed)", s, "tab:blue"),
         (f"2. Temporal sequence analysis: flagged |anomaly| > {anom}", s, "tab:blue"),
-        ("3. Flagged points replaced by 4-neighbor mean", stages["replaced"], "green"),
+        ("3. Flagged points replaced by 4-neighbor median", stages["replaced"], "green"),
         (f"4. After {_window_label(cfg.oscillation_window)} {osc_name} filter "
          f"(> {rthr} removed)", stages["std_filtered"], "teal"),
         (f"5. After {_window_label(cfg.smooth_window)} rolling mean", stages["cleaned"],
@@ -1118,6 +1157,207 @@ def plot_distributions(out, title, path):
     ax.set_ylabel("Density")
     ax.set_title(title)
     ax.legend()
+    _save(fig, path)
+
+
+# ---------------------------------------------------------------------------
+# Feature preservation: the most prominent reference events, stage by stage
+# ---------------------------------------------------------------------------
+
+def _smooth_1min(s, window="15min"):
+    """1-minute bins, then a centered rolling mean that needs half the window
+    filled (a 61-s sampler leaves some 1-minute bins empty)."""
+    need = max(1, int(pd.Timedelta(window) / pd.Timedelta("1min")) // 2)
+    return (s.resample("1min").mean()
+            .rolling(window, min_periods=need, center=True).mean())
+
+
+def find_events(ref, inst, n=6, min_sep="1D", half_width="3h", min_coverage=0.5):
+    """The n most prominent reference features during which 3D-PAWS has data.
+    Prominence = how far the 30-min smoothed reference rose over the preceding
+    `half_width` (peak minus the lowest point before it), so a sharp plume
+    ranks above a long, flat, elevated stretch. Repeatedly takes the most
+    prominent point and excludes +/-min_sep around it, so each event is
+    counted once. Events where 3D-PAWS has less than `min_coverage` of its
+    samples in the window cannot be assessed; they are returned as `missed`.
+    Each event is (peak time, rise in ug/m3, 3D-PAWS coverage)."""
+    r = _smooth_1min(ref, "30min")
+    sep, hw = pd.Timedelta(min_sep), pd.Timedelta(half_width)
+    prom = (r - r.rolling(hw, min_periods=30).min()).dropna()
+    have = inst.notna()
+    peaks, missed = [], []
+    while len(peaks) < n and not prom.empty and len(missed) < 5 * n:
+        t = prom.idxmax()
+        win = have[t - hw:t + hw]
+        cov = float(win.mean()) if len(win) else 0.0
+        (peaks if cov >= min_coverage else missed).append((t, float(prom.max()), cov))
+        prom = prom[(prom.index < t - sep) | (prom.index > t + sep)]
+    return sorted(peaks), sorted(missed)
+
+
+EVENT_MIN_R = 0.5   # below this, 3D-PAWS did not track the event: no lag is reported
+
+
+def xcorr_lag(inst, ref, max_lag_min=60):
+    """(shift in minutes, r) at which the 1-min, 5-min smoothed 3D-PAWS
+    series best correlates with the reference. Positive = 3D-PAWS later. Uses
+    the whole shape of the feature, so it is far steadier than comparing peak
+    times, which wander on broad or flat-topped events."""
+    a, b = _smooth_1min(inst, "5min"), _smooth_1min(ref, "5min")
+    best, best_r = np.nan, -np.inf
+    for lag in range(-max_lag_min, max_lag_min + 1):
+        j = pd.concat([a.shift(freq=f"{-lag}min"), b], axis=1, sort=True).dropna()
+        if len(j) < 30 or j.iloc[:, 0].std() == 0 or j.iloc[:, 1].std() == 0:
+            continue
+        rr = j.corr().iloc[0, 1]
+        if rr > best_r:
+            best, best_r = lag, rr
+    return best, (best_r if np.isfinite(best_r) else np.nan)
+
+
+def event_table(st, peaks, half_width="3h"):
+    """One row per reference event: 3D-PAWS coverage, how much of the event
+    cleaning touched, peak values at each stage, and timing (3D-PAWS minus
+    reference, minutes, positive = 3D-PAWS later):
+      lag_rise_min   cross-correlation over the rising limb only (window
+                     start to the reference peak): the detection/onset lag
+      lag_event_min  cross-correlation over the whole window
+      r_event        correlation at that best shift; when it is below
+                     EVENT_MIN_R, 3D-PAWS did not track the event and both
+                     lags are left blank
+    Timing uses the series with only >= ceiling values removed, so cleaning
+    cannot affect it."""
+    hw = pd.Timedelta(half_width)
+    stg = st.stages
+    rows = []
+    for t, rise_ug, cov in peaks:
+        w, rise = slice(t - hw, t + hw), slice(t - hw, t)
+        raw_w = st.grid[w]
+        n = int(raw_w.notna().sum())
+        n_out = int((raw_w.notna() & stg["no_outliers"][w].isna()).sum())
+        n_rep = int(stg["flagged"][w].sum())
+        n_rem = int(stg["removed"][w].sum())
+        inst = stg["no_outliers"]
+        lag_rise, r_rise = xcorr_lag(inst[rise], st.ref[rise])
+        lag_ev, r_ev = xcorr_lag(inst[w], st.ref[w])
+        tracked = np.isfinite(r_ev) and r_ev >= EVENT_MIN_R
+        rows.append({
+            "event_peak": t, "window_start": t - hw, "window_end": t + hw,
+            "reference_rise": round(rise_ug, 1),
+            "coverage_pct": round(100 * cov, 1), "n_samples": n,
+            "n_outliers_removed": n_out, "n_spikes_replaced": n_rep,
+            "n_oscillation_removed": n_rem,
+            "pct_touched": round(100 * (n_out + n_rep + n_rem) / max(n, 1), 2),
+            "peak_reference": st.ref[w].max(), "peak_raw": raw_w.max(),
+            "peak_cleaned": st.cleaned[w].max(), "peak_calibrated": st.calibrated[w].max(),
+            "lag_rise_min": lag_rise if tracked and r_rise >= EVENT_MIN_R else np.nan,
+            "lag_event_min": lag_ev if tracked else np.nan,
+            "r_event": round(r_ev, 2) if np.isfinite(r_ev) else np.nan,
+        })
+    df = pd.DataFrame(rows)
+    return df.round({"peak_reference": 1, "peak_raw": 1, "peak_cleaned": 1,
+                     "peak_calibrated": 1})
+
+
+def plot_events(st, table, path, ncols=2):
+    """Small multiples, one per event: reference, raw 3D-PAWS (with replaced
+    and removed points marked), cleaned and calibrated."""
+    n = len(table)
+    if n == 0:
+        return None
+    nrows = math.ceil(n / ncols)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(13, 3.4 * nrows), squeeze=False)
+    stg = st.stages
+    for ax, r in zip(axes.flat, table.itertuples()):
+        w = slice(r.window_start, r.window_end)
+        raw, fl, rm = stg["no_outliers"][w], stg["flagged"][w], stg["removed"][w]
+        ax.plot(st.ref[w].index, st.ref[w], color="black", lw=1.2, label="Reference")
+        ax.plot(raw.index, raw, color="tab:blue", lw=0.6, alpha=0.6, label="3D-PAWS raw")
+        ax.plot(st.cleaned[w].index, st.cleaned[w], color="green", lw=1, label="cleaned")
+        ax.plot(st.calibrated[w].index, st.calibrated[w], color="purple", lw=1,
+                label="calibrated")
+        ax.scatter(raw.index[fl], raw[fl], marker="x", color="red", s=18, zorder=3,
+                   label="spike replaced")
+        ax.scatter(raw.index[rm], raw[rm], color="orange", s=8, zorder=3,
+                   label="oscillation removed")
+        on = (f", rise lag {r.lag_rise_min:+.0f} min" if pd.notna(r.lag_rise_min)
+              else f", not tracked (r={r.r_event:.2f})" if r.r_event < EVENT_MIN_R else "")
+        ax.set_title(f"{r.event_peak:%Y-%m-%d %H:%M}  touched {r.pct_touched:.1f}%{on}",
+                     fontsize=9)
+        ax.set_ylabel("µg m$^{-3}$")
+        ax.tick_params(axis="x", labelsize=7)
+    for ax in list(axes.flat)[n:]:
+        ax.set_visible(False)
+    axes.flat[0].legend(fontsize=7, loc="upper left")
+    fig.suptitle(f"{st.title}: most prominent reference events, stage by stage "
+                 "(rise lag: + = 3D-PAWS later than reference)", fontsize=10)
+    _save(fig, path)
+
+
+def list_gaps(grid, n=10):
+    """The n longest stretches of missing 3D-PAWS samples."""
+    miss = grid.isna()
+    if not miss.any():
+        return pd.DataFrame(columns=["first_missing", "last_missing", "missing_samples",
+                                     "duration_hours"])
+    run_id = (miss != miss.shift()).cumsum()[miss]
+    t = grid.index.to_series()[miss]
+    g = t.groupby(run_id).agg(["first", "last", "size"])
+    g.columns = ["first_missing", "last_missing", "missing_samples"]
+    g["duration_hours"] = ((g["last_missing"] - g["first_missing"]).dt.total_seconds()
+                           / 3600).round(2)
+    return g.sort_values("missing_samples", ascending=False).head(n).reset_index(drop=True)
+
+
+def plot_window(st, start, end, path=None):
+    """Every cleaning stage for one time window, to check by eye that a real
+    feature survives: (1) raw vs reference with replaced and removed points,
+    (2) the spike test against its threshold, (3) the oscillation test against
+    its threshold, (4) cleaned and calibrated vs reference."""
+    w = slice(pd.Timestamp(start), pd.Timestamp(end))
+    stg, cfg = st.stages, st.cfg
+    raw, fl, rm = stg["no_outliers"][w], stg["flagged"][w], stg["removed"][w]
+    n_out = int((st.grid[w] >= cfg.outlier_ceiling).sum())
+    fig, axes = plt.subplots(4, 1, figsize=(12, 11), sharex=True)
+    ax = axes[0]
+    ax.plot(st.ref[w].index, st.ref[w], color="black", lw=1.2, label="Reference")
+    ax.plot(raw.index, raw, color="tab:blue", lw=0.7, label="3D-PAWS raw")
+    ax.scatter(raw.index[fl], raw[fl], marker="x", color="red", s=25, zorder=3,
+               label="spike replaced")
+    ax.scatter(raw.index[rm], raw[rm], color="orange", s=10, zorder=3,
+               label="oscillation removed")
+    ax.set_title(f"1. Raw 3D-PAWS vs reference ({n_out} values ≥ {cfg.outlier_ceiling:g} "
+                 "removed in this window, not shown)", fontsize=10, loc="left")
+    ax.legend(fontsize=8, loc="upper left")
+    ax.set_ylabel("µg m$^{-3}$")
+    ax = axes[1]
+    thr = stg["anomaly_threshold"]
+    _plot_threshold_band(ax, thr[w] if isinstance(thr, pd.Series) else thr)
+    ax.plot(stg["anomaly"][w].index, stg["anomaly"][w], color="purple", lw=0.7, zorder=2)
+    ax.set_title("2. Spike test: jump from neighbors vs threshold band "
+                 "(outside the band = replaced)", fontsize=10, loc="left")
+    ax.set_ylabel("Anomaly (µg m$^{-3}$)")
+    ax = axes[2]
+    osc, othr = stg["osc"][w], stg["osc_threshold"]
+    ax.plot(osc.index, osc, color="teal", lw=0.8, label=stg["osc_metric"])
+    if isinstance(othr, pd.Series):
+        ax.plot(othr[w].index, othr[w], color="red", ls="--", lw=1, label="threshold")
+    else:
+        ax.axhline(othr, color="red", ls="--", lw=1, label="threshold")
+    ax.set_title("3. Oscillation test: metric vs threshold (above = removed)",
+                 fontsize=10, loc="left")
+    ax.set_ylabel(f"{stg['osc_metric'].capitalize()} (µg m$^{{-3}}$)")
+    ax.legend(fontsize=8, loc="upper left")
+    ax = axes[3]
+    ax.plot(st.ref[w].index, st.ref[w], color="black", lw=1.2, label="Reference")
+    ax.plot(st.cleaned[w].index, st.cleaned[w], color="green", lw=1, label="cleaned")
+    if getattr(st, "calibrated", None) is not None:
+        ax.plot(st.calibrated[w].index, st.calibrated[w], color="purple", lw=1,
+                label="calibrated")
+    ax.set_title("4. After cleaning (and calibration, once fitted)", fontsize=10, loc="left")
+    ax.set_ylabel("µg m$^{-3}$")
+    ax.legend(fontsize=8, loc="upper left")
+    fig.suptitle(f"{st.title}: {w.start} to {w.stop}", fontsize=11)
     _save(fig, path)
 
 
@@ -1191,7 +1431,15 @@ def _slug(text):
     return re.sub(r"[^A-Za-z0-9]+", "_", str(text)).strip("_") or "run"
 
 
-def run(args):
+# ---------------------------------------------------------------------------
+# The pipeline in stages. run() calls these in order; the notebook
+# (pm25_3dpaws_pipeline_general.ipynb) calls the same functions one cell at a
+# time. Each stage reads what earlier stages put on `st` and adds its results.
+# ---------------------------------------------------------------------------
+
+def setup(args):
+    """Settings -> run state `st` (config, output folder, file names)."""
+    from types import SimpleNamespace
     if args.tz:
         utc_offset = standard_utc_offset(args.tz)
     elif args.utc_offset is not None:
@@ -1214,182 +1462,267 @@ def run(args):
         piecewise_split=args.piecewise_split,
         low_bias_cutoff=args.low_bias_cutoff,
     )
-    outdir = resolve_outdir(args.outdir, cfg.instrument_id, args.demo)
-    outdir.mkdir(parents=True, exist_ok=True)
-    tag = _slug(f"{cfg.name}_{cfg.instrument_id}" if cfg.instrument_id else cfg.name)
-    title = f"{cfg.name} (Instrument {cfg.instrument_id})" if cfg.instrument_id else cfg.name
-
+    st = SimpleNamespace(args=args, cfg=cfg, utc_offset=utc_offset)
+    st.outdir = resolve_outdir(args.outdir, cfg.instrument_id, args.demo)
+    st.outdir.mkdir(parents=True, exist_ok=True)
+    st.tag = _slug(f"{cfg.name}_{cfg.instrument_id}" if cfg.instrument_id else cfg.name)
+    st.title = (f"{cfg.name} (Instrument {cfg.instrument_id})" if cfg.instrument_id
+                else cfg.name)
     if args.demo:
         args.instrument, args.reference = make_demo_data(
-            utc_offset, outdir, two_cluster=args.demo_two_cluster)
+            utc_offset, st.outdir, two_cluster=args.demo_two_cluster)
         args.inst_time_col, args.inst_value_col = "time", "pm1e25"
         args.ref_time_col, args.ref_value_col = "time", "pm25"
+    print(f"== {st.title} ==")
+    return st
 
-    print(f"== {title} ==")
+
+def stage_load(st):
+    """Read both files onto local standard time; keep the concurrent period."""
+    args, off = st.args, st.utc_offset
     raw = load_instrument(args.instrument, args.inst_time_col, args.inst_value_col,
-                          utc_offset, args.inst_skiprows)
+                          off, args.inst_skiprows)
     ref = load_reference(args.reference, args.ref_time_col, args.ref_value_col,
-                         args.ref_skiprows, args.ref_time_format,
-                         args.ref_tz, utc_offset)
-    print(f"  time base: local standard time (UTC{utc_offset:+g}); "
+                         args.ref_skiprows, args.ref_time_format, args.ref_tz, off)
+    print(f"  time base: local standard time (UTC{off:+g}); "
           f"3D-PAWS from UTC, reference from '{args.ref_tz}'")
-
     if args.drop_zeros:
         nz_i, nz_r = int((raw <= 0).sum()), int((ref <= 0).sum())
         raw, ref = raw[raw > 0], ref[ref > 0]
         print(f"  dropped zero readings: 3D-PAWS {nz_i} "
               f"({100*nz_i/(len(raw)+nz_i):.1f}%), reference {nz_r}")
-
-    # Keep only the concurrent observation period
-    start, end = max(raw.index.min(), ref.index.min()), min(raw.index.max(), ref.index.max())
+    start = max(raw.index.min(), ref.index.min())
+    end = min(raw.index.max(), ref.index.max())
     if start >= end:
         raise SystemExit("  [error] the instrument and reference records do not overlap; "
                          "check the time columns and time zone settings")
-    raw, ref = raw[start:end], ref[start:end]
+    st.raw, st.ref, st.start, st.end = raw[start:end], ref[start:end], start, end
     print(f"  concurrent period: {start} -> {end}")
+    return st
 
-    # Sampling intervals and gap handling
-    interval = (pd.Timedelta(args.interval) if args.interval != "auto"
-                else infer_interval(raw.index))
-    ref_interval = infer_interval(ref.index)
-    tolerance = (pd.Timedelta(args.tolerance) if args.tolerance != "auto"
-                 else ref_interval)
-    grid, gap_info = insert_gap_rows(raw, interval)
-    print(f"  3D-PAWS interval: {interval.total_seconds():.1f} s; "
-          f"{gap_info['n_gaps']} gaps, {gap_info['n_inserted']} empty rows inserted "
-          f"({100*gap_info['n_inserted']/len(grid):.1f}% of the record)")
-    print(f"  reference interval: {ref_interval.total_seconds():.1f} s; "
-          f"pairing tolerance {tolerance.total_seconds():.1f} s")
 
-    lag = estimate_time_lag(raw, ref)
-    print(f"  alignment check: best lag {lag['best_lag_min']:+d} min "
-          f"(r={lag['r_best']:.3f}; r at 0 lag={lag['r_at_zero']:.3f})")
-    if abs(lag["best_lag_min"]) >= 30:
-        print("  [warn] series look misaligned by ~"
-              f"{abs(lag['best_lag_min'])} min; check time zone / DST settings")
+def stage_regularize(st):
+    """Sampling intervals; insert empty rows where 3D-PAWS samples are missing."""
+    args = st.args
+    st.interval = (pd.Timedelta(args.interval) if args.interval != "auto"
+                   else infer_interval(st.raw.index))
+    st.ref_interval = infer_interval(st.ref.index)
+    st.tolerance = (pd.Timedelta(args.tolerance) if args.tolerance != "auto"
+                    else st.ref_interval)
+    st.grid, st.gap_info = insert_gap_rows(st.raw, st.interval)
+    gi = st.gap_info
+    print(f"  3D-PAWS interval: {st.interval.total_seconds():.1f} s; "
+          f"{gi['n_gaps']} gaps, {gi['n_inserted']} empty rows inserted "
+          f"({100*gi['n_inserted']/len(st.grid):.1f}% of the record)")
+    print(f"  reference interval: {st.ref_interval.total_seconds():.1f} s; "
+          f"pairing tolerance {st.tolerance.total_seconds():.1f} s")
+    return st
 
-    # ---- Cleaning ----
-    cleaned, stages, clean_info, models = clean_instrument(grid, cfg, interval)
-    no_outliers = stages["no_outliers"]
-    sweep = threshold_sweep(no_outliers, models["anomaly"], cfg.anomaly_threshold)
-    sweep.to_csv(outdir / f"{tag}_anomaly_threshold_sweep.csv", index=False)
-    for k, v in clean_info.items():
+
+def stage_clock_check(st):
+    """Diagnostic only: confirm the two clocks agree (nothing is shifted)."""
+    st.lag, st.lag_curve = estimate_time_lag(st.raw, st.ref, ceiling=st.cfg.outlier_ceiling)
+    lag = st.lag
+    print(f"  clock check (3D-PAWS values >= {st.cfg.outlier_ceiling:g} excluded): "
+          f"best shift {lag['best_lag_min']:+d} min, r={lag['r_best']:.3f} "
+          f"(r at 0 shift={lag['r_at_zero']:.3f}) -> {lag['verdict']}")
+    if lag["verdict"] == "agree":
+        print("    clocks agree; diagnostic only, the data are not shifted")
+    elif lag["verdict"] == "offset":
+        print(f"  [warn] series look offset by ~{abs(lag['best_lag_min'])} min; "
+              "check the --tz / --ref-tz settings")
+    else:
+        print(f"  [warn] correlation below {CLOCK_MIN_R} at every shift, so the clock check "
+              "cannot tell; look at the raw vs reference plot for a sensor fault")
+    return st
+
+
+def stage_clean(st):
+    """Outliers, spike replacement, oscillation removal, smoothing."""
+    st.cleaned, st.stages, st.clean_info, st.models = clean_instrument(
+        st.grid, st.cfg, st.interval)
+    st.no_outliers = st.stages["no_outliers"]
+    st.sweep = threshold_sweep(st.no_outliers, st.models["anomaly"],
+                               st.cfg.anomaly_threshold)
+    for k, v in st.clean_info.items():
         print(f"  {k}: {v}")
+    return st
 
-    # ---- Calibration: model choice by time-blocked cross-validation ----
-    clean_df = add_differences(align(cleaned, ref, tolerance))
+
+def stage_cross_validate(st):
+    """Pair with the reference; score candidate models on held-out time blocks."""
+    args = st.args
+    st.clean_df = add_differences(align(st.cleaned, st.ref, st.tolerance))
     names = AUTO_MODELS if args.calibration == "auto" else [args.calibration]
     buffer = pd.Timedelta(args.cv_buffer)
-    cv_folds, cv_oof = {}, {}
+    st.cv_folds, st.cv_oof = {}, {}
     for nm in names:
-        cv_folds[nm], cv_oof[nm] = cross_validate(clean_df, make_fitter(nm, cfg),
-                                                  args.cv_folds, buffer)
-    base_folds = cv_baseline(clean_df, args.cv_folds, buffer)
-    cv_table = summarize_cv({"cleaned (no calibration)": base_folds, **cv_folds})
-    chosen, reasons = select_model(cv_folds, names)
-    cv_table["chosen"] = cv_table["model"] == chosen
-    n_folds = int(cv_table.loc[cv_table.model == chosen, "folds"].sum()) if len(cv_table) else 0
+        st.cv_folds[nm], st.cv_oof[nm] = cross_validate(
+            st.clean_df, make_fitter(nm, st.cfg), args.cv_folds, buffer)
+    st.base_folds = cv_baseline(st.clean_df, args.cv_folds, buffer)
+    st.cv_table = summarize_cv({"cleaned (no calibration)": st.base_folds, **st.cv_folds})
+    st.chosen, st.reasons = select_model(st.cv_folds, names)
+    st.cv_table["chosen"] = st.cv_table["model"] == st.chosen
+    st.cv_all_folds = pd.concat(
+        [f.assign(model=nm) for nm, f in
+         {"cleaned (no calibration)": st.base_folds, **st.cv_folds}.items() if not f.empty]
+        or [pd.DataFrame(columns=["model"])])
+    tab = st.cv_table
+    n_folds = int(tab.loc[tab.model == st.chosen, "folds"].sum()) if len(tab) else 0
     if n_folds < 2:
         print("  [warn] too little data for cross-validation; held-out scores are "
               "unavailable and the simplest model is used")
     print(f"  cross-validation: {args.cv_folds} consecutive time blocks, "
           f"{args.cv_buffer} buffer; scores on HELD-OUT blocks (mean ± s.e.):")
-    for r in cv_table.itertuples():
+    for r in tab.itertuples():
         print(f"    {r.model:<26} RMSE={r.RMSE_mean:.2f} ± {r.RMSE_se:.2f}  "
               f"MAE={r.MAE_mean:.2f}  R2(1-SS)={r.R2_det_mean:.3f}  bias={r.bias_mean:+.2f}"
               + ("   <- chosen" if r.chosen else ""))
-    for line in reasons:
+    for line in st.reasons:
         print(f"    selection: {line}")
+    return st
 
-    x_all, y_all = clean_df["instrument"].to_numpy(), clean_df["reference"].to_numpy()
-    cal, fit_weights = make_fitter(chosen, cfg)(x_all, y_all)
-    print(f"  calibration ({chosen}, refit on all data):")
-    for line in cal.describe():
+
+def stage_calibrate(st):
+    """Refit the chosen model on all paired data and apply it."""
+    x, y = st.clean_df["instrument"].to_numpy(), st.clean_df["reference"].to_numpy()
+    st.cal, st.fit_weights = make_fitter(st.chosen, st.cfg)(x, y)
+    print(f"  calibration ({st.chosen}, refit on all data):")
+    for line in st.cal.describe():
         print(f"    {line}")
-    if any(m <= 0 for _, _, m, _ in cal.segments):
+    if any(m <= 0 for _, _, m, _ in st.cal.segments):
         print("  [warn] a calibration segment has a non-positive slope; "
               "inspect the regression plot")
+    base = st.no_outliers if st.args.apply_to == "raw" else st.cleaned
+    st.calibrated = pd.Series(st.cal.apply(base.to_numpy()), index=base.index)
+    return st
 
-    base = no_outliers if args.apply_to == "raw" else cleaned
-    calibrated = pd.Series(cal.apply(base.to_numpy()), index=base.index)
 
-    out = align(no_outliers, ref, tolerance).rename(columns={"instrument": "raw"})
-    out = out.join(cleaned.rename("cleaned"), how="left")
-    out = out.join(calibrated.rename("calibrated"), how="left")
-    if chosen in cv_oof:
-        out = out.join(cv_oof[chosen], how="left")
+def stage_evaluate(st):
+    """Per-minute output table and scores: raw, cleaned, calibrated, held-out."""
+    args = st.args
+    out = align(st.no_outliers, st.ref, st.tolerance).rename(columns={"instrument": "raw"})
+    out = out.join(st.cleaned.rename("cleaned"), how="left")
+    out = out.join(st.calibrated.rename("calibrated"), how="left")
+    if st.chosen in st.cv_oof:
+        out = out.join(st.cv_oof[st.chosen], how="left")
     else:
         out["calibrated_cv"] = np.nan
     out["delta_raw"] = out["raw"] - out["reference"]
     out["delta_calibrated"] = out["calibrated"] - out["reference"]
-
-    ev = out
-    if args.eval_start or args.eval_end:
-        ev = out.loc[args.eval_start:args.eval_end]
-    m_raw = metrics(ev["raw"].to_numpy(), ev["reference"].to_numpy())
-    m_cln = metrics(ev["cleaned"].to_numpy(), ev["reference"].to_numpy())
-    m_cal = metrics(ev["calibrated"].to_numpy(), ev["reference"].to_numpy())
-    m_cv = metrics(ev["calibrated_cv"].to_numpy(), ev["reference"].to_numpy())
+    st.out = out
+    st.ev = out.loc[args.eval_start:args.eval_end] if (args.eval_start or args.eval_end) else out
+    st.scores = {lab: metrics(st.ev[col].to_numpy(), st.ev["reference"].to_numpy())
+                 for lab, col in [("raw", "raw"), ("cleaned", "cleaned"),
+                                  ("calibrated", "calibrated"),
+                                  ("calibrated_cv", "calibrated_cv")]}
     print("  overall scores (calibrated = fitted and scored on the same data; "
           "calibrated_cv = each block predicted by a model that never saw it):")
-    for lab, m in [("raw", m_raw), ("cleaned", m_cln), ("calibrated", m_cal),
-                   ("calibrated_cv", m_cv)]:
+    for lab, m in st.scores.items():
         print(f"    {lab:<14} R2(pearson)={m['R2']:.3f}  R2(1-SS)={m['R2_det']:.3f}  "
               f"RMSE={m['RMSE']:.2f}  MAE={m['MAE']:.2f}  bias={m['mean_bias']:+.2f}  n={m['n']}")
+    return st
 
-    # ---- Outputs ----
-    out.to_csv(outdir / f"{tag}_calibrated_timeseries.csv")
-    cv_table.to_csv(outdir / f"{tag}_cv_summary.csv", index=False)
-    pd.concat([f.assign(model=nm) for nm, f in
-               {"cleaned (no calibration)": base_folds, **cv_folds}.items() if not f.empty]
-              or [pd.DataFrame()]).to_csv(outdir / f"{tag}_cv_folds.csv", index=False)
-    summary = {
+
+def stage_events(st, n=6, half_width="3h"):
+    """The most prominent reference events (with 3D-PAWS data) and what cleaning did
+    to each; larger events that 3D-PAWS missed are listed separately."""
+    peaks, missed = find_events(st.ref, st.grid, n=n, half_width=half_width)
+    st.events = event_table(st, peaks, half_width)
+    st.missed_events = pd.DataFrame(missed, columns=["event_peak", "reference_rise",
+                                                     "coverage"])
+    if len(st.events):
+        e = st.events
+        lr = e.lag_rise_min.dropna()
+        print(f"  most prominent reference events with 3D-PAWS data ({len(e)}): points touched "
+              f"by cleaning {e.pct_touched.min():.1f}-{e.pct_touched.max():.1f}%; "
+              + (f"rise lag median {lr.median():+.0f} min (range {lr.min():+.0f} to "
+                 f"{lr.max():+.0f}, {len(lr)} events; + = 3D-PAWS later)" if len(lr)
+                 else "no event tracked well enough to measure a lag"))
+        nt = e[e.r_event < EVENT_MIN_R]
+        if len(nt):
+            print(f"  [note] 3D-PAWS did not track {len(nt)} event(s) (r < {EVENT_MIN_R}): "
+                  + ", ".join(f"{t:%Y-%m-%d %H:%M}" for t in nt.event_peak))
+    if len(st.missed_events):
+        print(f"  [note] {len(st.missed_events)} larger reference event(s) had too little "
+              "3D-PAWS data to assess: " + ", ".join(
+                  f"{t:%Y-%m-%d %H:%M} (rise {v:.0f} µg/m3)" for t, v, _ in missed))
+    return st
+
+
+def build_summary(st):
+    args, cfg = st.args, st.cfg
+    return {
         "config": asdict(cfg), "time_zone_input": args.tz,
-        "period": [str(start), str(end)],
-        "time_base": f"local standard time (UTC{utc_offset:+g})",
-        "sampling": {"instrument_interval_s": interval.total_seconds(),
-                     "reference_interval_s": ref_interval.total_seconds(),
-                     "pairing_tolerance_s": tolerance.total_seconds(), **gap_info},
+        "period": [str(st.start), str(st.end)],
+        "time_base": f"local standard time (UTC{st.utc_offset:+g})",
+        "sampling": {"instrument_interval_s": st.interval.total_seconds(),
+                     "reference_interval_s": st.ref_interval.total_seconds(),
+                     "pairing_tolerance_s": st.tolerance.total_seconds(), **st.gap_info},
         "reference_tz_input": str(args.ref_tz), "drop_zeros": bool(args.drop_zeros),
-        "alignment_check": lag,
-        "cleaning": clean_info,
+        "clock_check": st.lag,
+        "cleaning": st.clean_info,
         "threshold_models": {k: (None if m is None else
                                  {"a": m.a, "b": m.b, "k": m.k, "bins_level_n_spread": m.bins})
-                             for k, m in models.items()},
-        "calibration": {"requested": args.calibration, "chosen": chosen,
-                        "equations": cal.describe(),
+                             for k, m in st.models.items()},
+        "calibration": {"requested": args.calibration, "chosen": st.chosen,
+                        "equations": st.cal.describe(),
                         "cross_validation": {"folds": args.cv_folds, "buffer": args.cv_buffer,
-                                             "selection": reasons,
-                                             "summary": cv_table.to_dict("records")}},
+                                             "selection": st.reasons,
+                                             "summary": st.cv_table.to_dict("records")}},
         "applied_to": args.apply_to,
         "eval_window": [args.eval_start, args.eval_end],
-        "metrics": {"raw": m_raw, "cleaned": m_cln, "calibrated": m_cal,
-                    "calibrated_cv": m_cv},
+        "metrics": st.scores,
+        "events": st.events.to_dict("records"),
+        "events_missed_no_3dpaws_data": st.missed_events.to_dict("records"),
     }
-    with open(outdir / f"{tag}_summary.json", "w") as f:
-        json.dump(summary, f, indent=2, default=str)
-
-    plot_raw_vs_ref(grid, ref, title, outdir / f"{tag}_01_raw_vs_reference.png")
-    plot_anomaly(stages, models["anomaly"], cfg.anomaly_threshold, sweep, title,
-                 outdir / f"{tag}_02_neighborhood_anomaly.png")
-    plot_oscillation(stages, models["oscillation"], cfg, interval, title,
-                     outdir / f"{tag}_03_oscillation.png")
-    plot_cleaned(grid, cleaned, ref, cfg, title, outdir / f"{tag}_04_cleaned.png")
-    plot_reldiff(clean_df, title, outdir / f"{tag}_05_relative_difference.png")
-    plot_scatter(clean_df, fit_weights, cal, title, outdir / f"{tag}_06_regression.png")
-    plot_calibrated(ev, m_raw, m_cal, m_cv, title, outdir / f"{tag}_07_calibrated.png")
-    plot_distributions(out, title, outdir / f"{tag}_08_distributions.png")
-    plot_workflow(ref, stages, calibrated, cfg, models, chosen, title,
-                  outdir / f"{tag}_09_workflow_all_stages.png")
-    plot_cv(cv_table, pd.concat([f.assign(model=nm) for nm, f in
-                                 {"cleaned (no calibration)": base_folds, **cv_folds}.items()
-                                 if not f.empty] or [pd.DataFrame(columns=["model"])]),
-            title, outdir / f"{tag}_10_cross_validation.png")
-    print(f"  outputs written to {outdir.resolve()}")
-    return summary
 
 
-def parse_args():
+def write_outputs(st):
+    """All CSV, JSON and PNG files into st.outdir."""
+    d, tag, title, cfg = st.outdir, st.tag, st.title, st.cfg
+    st.sweep.to_csv(d / f"{tag}_anomaly_threshold_sweep.csv", index=False)
+    st.out.to_csv(d / f"{tag}_calibrated_timeseries.csv")
+    st.cv_table.to_csv(d / f"{tag}_cv_summary.csv", index=False)
+    st.cv_all_folds.to_csv(d / f"{tag}_cv_folds.csv", index=False)
+    st.events.to_csv(d / f"{tag}_events.csv", index=False)
+    st.summary = build_summary(st)
+    with open(d / f"{tag}_summary.json", "w") as f:
+        json.dump(st.summary, f, indent=2, default=str)
+    sc = st.scores
+    plot_raw_vs_ref(st.grid, st.ref, title, d / f"{tag}_01_raw_vs_reference.png")
+    plot_anomaly(st.stages, st.models["anomaly"], cfg.anomaly_threshold, st.sweep, title,
+                 d / f"{tag}_02_neighborhood_anomaly.png")
+    plot_oscillation(st.stages, st.models["oscillation"], cfg, st.interval, title,
+                     d / f"{tag}_03_oscillation.png")
+    plot_cleaned(st.grid, st.cleaned, st.ref, cfg, title, d / f"{tag}_04_cleaned.png")
+    plot_reldiff(st.clean_df, title, d / f"{tag}_05_relative_difference.png")
+    plot_scatter(st.clean_df, st.fit_weights, st.cal, title, d / f"{tag}_06_regression.png")
+    plot_calibrated(st.ev, sc["raw"], sc["calibrated"], sc["calibrated_cv"], title,
+                    d / f"{tag}_07_calibrated.png")
+    plot_distributions(st.out, title, d / f"{tag}_08_distributions.png")
+    plot_workflow(st.ref, st.stages, st.calibrated, cfg, st.models, st.chosen, title,
+                  d / f"{tag}_09_workflow_all_stages.png")
+    plot_cv(st.cv_table, st.cv_all_folds, title, d / f"{tag}_10_cross_validation.png")
+    plot_events(st, st.events, d / f"{tag}_11_events.png")
+    print(f"  outputs written to {d.resolve()}")
+    return st
+
+
+STAGES = [stage_load, stage_regularize, stage_clock_check, stage_clean,
+          stage_cross_validate, stage_calibrate, stage_evaluate, stage_events]
+
+
+def run(args):
+    st = setup(args)
+    for stage in STAGES:
+        stage(st)
+    write_outputs(st)
+    return st.summary
+
+
+def parse_args(argv=None):
+    """Command-line options. The notebook passes the same options as a list."""
     p = argparse.ArgumentParser(description="3D-PAWS PM2.5 cleaning + calibration (generalized)")
     io = p.add_argument_group("input files")
     io.add_argument("--instrument", help="3D-PAWS CSV (CHORDS export, UTC timestamps)")
@@ -1479,7 +1812,7 @@ def parse_args():
                          "(default: results_<instrument-id>, or results_demo with --demo). "
                          "An absolute path is used as given.")
 
-    a = p.parse_args()
+    a = p.parse_args(argv)
     if not a.demo and not (a.instrument and a.reference):
         p.error("provide --instrument and --reference, or use --demo")
     if not a.demo and not (a.tz or a.utc_offset is not None):
@@ -1496,4 +1829,5 @@ def parse_args():
 
 
 if __name__ == "__main__":
+    matplotlib.use("Agg")   # write files only; the notebook keeps its inline backend
     run(parse_args())
