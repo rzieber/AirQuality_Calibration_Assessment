@@ -50,10 +50,14 @@ settings, scored the same way, gave **2.01 µg/m³**.
 
 ## 2. What the pipeline does, step by step
 
-1. **Load and line up the clocks.** 3D-PAWS timestamps are in UTC. Reference monitors usually
+1. **Put both clocks on the same time.** 3D-PAWS timestamps are in UTC. Reference monitors usually
    record in local *standard* time (no daylight saving). Both are converted to local standard
-   time. The script then checks the two records really line up by sliding one against the other
-   and reporting which shift matches best. That shift should be close to 0.
+   time. This conversion is the only time adjustment the script makes.
+
+   As a **check only**, it then slides one record against the other and reports which shift
+   matches best. Readings of 350 µg/m³ or more are left out of this check. The data are never
+   shifted. The check is there to catch a wrong time zone or daylight-saving setting, which would
+   show up as a best shift near ±60 minutes.
 2. **Trim to the overlap.** Only the period covered by both files is kept.
 3. **Mark missing data.** Gaps in the 3D-PAWS record get blank rows so later steps know data is
    missing rather than assuming the readings are continuous.
@@ -70,7 +74,11 @@ settings, scored the same way, gave **2.01 µg/m³**.
 8. **Calibrate.** The cleaned 3D-PAWS data is paired with the reference minute by minute. Two
    candidate equations are fitted and compared on held-out time blocks, and the better one is
    refitted on all the data and applied.
-9. **Report.** Results, plots and the final equation are written to the output folder.
+9. **Check that real events survived.** The six biggest rises in the reference are found
+   automatically. For each one, the script reports how much of it cleaning changed, the peak value
+   at each stage, and how many minutes earlier or later 3D-PAWS responded than the reference.
+   Events during which 3D-PAWS has no data are listed separately.
+10. **Report.** Results, plots and the final equation are written to the output folder.
 
 ---
 
@@ -140,6 +148,30 @@ python pm25_3dpaws_pipeline_general.py --demo                # writes to results
 
 For a list of every option: `python pm25_3dpaws_pipeline_general.py --help`
 
+### Step-by-step notebook
+
+`pm25_3dpaws_pipeline_general.ipynb` runs the same pipeline one stage at a time. Below each stage
+it shows that stage's report, tables and plots, so you can see exactly what each step did before
+moving on. It calls the same functions as the script, so the results are identical.
+
+The notebook also has a **zoom** cell, which shows every cleaning stage for any time window you
+choose: the raw data, the spike test against its threshold, the oscillation test against its
+threshold, and the final result. It is the quickest way to check by eye that a particular smoke
+event or inversion was kept.
+
+To use it:
+1. Open it in VS Code (install the Jupyter extension, and choose the `.venv` environment as the
+   kernel when asked), or run `jupyter notebook` in the project folder after activating `.venv`.
+2. Edit the **Settings** cell (the same information as the command-line options above).
+3. Choose *Run All*.
+
+Nothing is saved until the last cell, which is commented out. Remove the `#` to write the usual
+output files.
+
+To share results with someone who doesn't run Python, export a run notebook as HTML. In VS Code,
+use the notebook's `...` menu → *Export* → HTML. Or run
+`jupyter nbconvert --to html <notebook>` on a notebook that has already been run.
+
 ---
 
 ## 4. What it produces
@@ -176,6 +208,7 @@ the model with a bend, the equation has two parts, one each side of the bend poi
 | `_calibrated_timeseries.csv` | The data minute by minute. Columns: `time` (local standard time), `raw` (3D-PAWS as recorded), `reference`, `cleaned` (after steps 4–7), `calibrated` (equation applied), `calibrated_cv` (each time block predicted by an equation that never saw it), and `delta_raw` / `delta_calibrated` (3D-PAWS minus reference, before and after calibration). Blank cells mean the point was removed or missing. |
 | `_cv_summary.csv` | One row per candidate equation, with its average held-out accuracy across the 5 time blocks. The `chosen` column marks the winner. |
 | `_cv_folds.csv` | The same comparison broken out by time block, with each block's start and end date. Useful for seeing whether accuracy changes over the season. |
+| `_events.csv` | One row per prominent reference event (the six biggest rises), with: the time window; how much of the window 3D-PAWS has data for; how many points cleaning removed or replaced (`pct_touched`); the peak at each stage (reference, raw, cleaned, calibrated); and the timing lag (`lag_rise_min` for the rising edge, `lag_event_min` for the whole event; minutes, + = 3D-PAWS later). `r_event` is how well 3D-PAWS tracked the event. Below 0.5 the lags are left blank, because the sensor didn't really see the event. |
 | `_anomaly_threshold_sweep.csv` | How many points the spike filter would flag at stricter and looser settings than the one used. If the count changes a lot between neighboring rows, the setting matters for this dataset and is worth a look. |
 
 ### Plots
@@ -192,6 +225,7 @@ the model with a bend, the equation has two parts, one each side of the bend poi
 | `_08_distributions.png` | Histograms of reference, raw and calibrated values. | The calibrated distribution should resemble the reference. |
 | `_09_workflow_all_stages.png` | Every stage of the pipeline stacked in one figure. | A single overview suitable for a presentation. |
 | `_10_cross_validation.png` | Held-out accuracy of each candidate equation in each time block. | Whether the winner wins consistently or just narrowly. |
+| `_11_events.png` | One panel per event from `_events.csv`: reference, raw, cleaned and calibrated, with replaced and removed points marked. | Whether the event's shape survives cleaning, whether the calibrated peak reaches the reference peak, and the timing lag. |
 
 ---
 
@@ -200,18 +234,27 @@ the model with a bend, the equation has two parts, one each side of the bend poi
 The terminal prints a short report. The key lines from the May–Oct 2026 Boulder run:
 
 ```
-alignment check: best lag +5 min (r=0.962; r at 0 lag=0.961)
+clock check (3D-PAWS values >= 350 excluded): best shift -5 min, r=0.962 (r at 0 shift=0.961) -> agree
 anomaly_threshold: 6 x (0.39 + 0.028 x L)
 pct_anomaly_replaced: 0.134
 pct_oscillation_removed: 0.041
 selection: hinge vs robust_linear: ... (paired over 5 blocks, 1 won) -> keep robust_linear
     y = 0.569x + 2.749
 calibrated_cv  R2(pearson)=0.920  R2(1-SS)=0.920  RMSE=1.56  ...
+most prominent reference events with 3D-PAWS data (6): points touched by cleaning 0.0-1.4%; rise lag median -9 min ...
+[note] 4 larger reference event(s) had too little 3D-PAWS data to assess: ...
 ```
 
-- **Alignment check.** The best shift should be within a few minutes of 0. A shift near ±60
-  minutes means a time zone setting is wrong (usually `--ref-tz`), and the results should not be
-  used.
+- **Clock check.** This is a diagnostic only; the data are never shifted. Its verdict is one of
+  three:
+  - `agree`: the best shift is within ±30 minutes, so the time zone settings are right. A few
+    minutes either way is within the resolution of the check.
+  - `offset`: the best shift is about an hour or more. A time zone setting is wrong (usually
+    `--ref-tz`), and the results should not be used.
+  - `inconclusive`: the two records correlate too weakly at every shift to judge. Look at plot
+    01 for a sensor fault.
+
+  Negative means 3D-PAWS is earlier than the reference; positive means later.
 - **Thresholds.** `6 x (0.39 + 0.028 x L)` means a reading is flagged as a spike if it is more
   than 6 × (0.39 + 0.028 × the local concentration) away from its neighbors: about 2.5 µg/m³ in
   clean air, more during smoke.
@@ -230,6 +273,9 @@ calibrated_cv  R2(pearson)=0.920  R2(1-SS)=0.920  RMSE=1.56  ...
   - **R2(1-SS):** how close the values actually are. It can be negative before calibration when
     the sensor reads consistently high or low.
   - **bias:** average over- or under-reading. Near 0 after calibration.
+- **Events.** The `pct_touched` range shows how much of the biggest real events cleaning changed;
+  it should be small. The rise lag is how many minutes earlier (−) or later (+) 3D-PAWS
+  responded. A `[note]` lists big reference events that 3D-PAWS has no data for, or didn't track.
 
 ---
 
@@ -254,6 +300,27 @@ when the sensor sat beside a reference. It does not calibrate sensors that have 
   effect should be small.
 
 **Open questions for review:**
+- **The calibration falls short at event peaks.** The equation is chosen to minimize the average
+  error over the whole record, which is mostly clean air, so smoke peaks carry little weight:
+  - **May–Oct 2026:** the calibrated peaks reach about 75% of the reference peaks (e.g. 35.0 vs.
+    43.5 µg/m³ on Aug 2).
+  - **Oct–Dec 2025 Realization Fire (Nov 18):** the reference peaked at 37.4 µg/m³, the cleaned
+    3D-PAWS at 32.5, and the calibrated value only 15.8. The line with a bend that was chosen for
+    that period has a slope of 0.36 above the bend.
+
+  If accuracy during events matters more than average accuracy, the way the model is chosen needs
+  to change. See `_events.csv` and `_11_events.png`.
+- **3D-PAWS responds earlier than Marine St, not later.** Against Marine St, the 3D-PAWS rise
+  comes before the reference's:
+  - about 9 minutes earlier in May–Oct 2026 (6 events, between 3 and 15 minutes);
+  - about 6 minutes earlier in Oct–Dec 2025 (4 events, between 4 and 7 minutes).
+
+  This is the opposite of the onset lag seen at other sites. It may be a property of the
+  reference (instrument response time, or how its data logger time-stamps averages) rather than
+  of the sensor. The lag is reported, not corrected.
+- **Missing 3D-PAWS data in 2026.** The 3D-PAWS record has no data paired with the reference from
+  May 14 to June 12, 2026. Its gaps also cover the four biggest reference rises of the period,
+  including a 92 µg/m³ rise on June 28. Those events can't be assessed.
 - **Paper Eq. 6.** Neither the original script nor this one reproduces Eq. 6 (`0.82x + 0.92` for
   Boulder) from the Oct–Dec 2025 files in `data/raw/`. Both get about `0.51x + 1.95`. The files
   or reference column Kaylena used may differ from these.
