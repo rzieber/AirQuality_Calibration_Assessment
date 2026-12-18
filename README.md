@@ -12,6 +12,21 @@ It follows the method in Kaylena Pham's SOARS paper (`docs/`), with one differen
 assumption that anyone has already studied the data. Every setting Kaylena chose by inspecting
 plots is now worked out from the data itself, each time the script runs.
 
+> **Prefer to step through it?** Open **`pm25_3dpaws_pipeline_general.ipynb`** instead of running
+> the script. The notebook runs the same pipeline one stage at a time, with each stage's report
+> and plots underneath it, and gives identical results. To open it:
+>
+> 1. Run the one-time setup in [section 3](#3-how-to-run-it). It installs the notebook tools.
+> 2. Open the `.ipynb` file in **VS Code** (with the Jupyter extension) and choose the `.venv`
+>    environment as the kernel. Or, in a terminal in the project folder, run
+>    `source .venv/bin/activate` and then `jupyter notebook`.
+> 3. Edit the **Settings** cell, then choose **Run All**.
+>
+> Details are in [Step-by-step notebook](#step-by-step-notebook).
+>
+> **Just want to see the results without Python?** Open an exported HTML copy in a browser, e.g.
+> `results/results_153_2026/Boulder_153_notebook.html`.
+
 ---
 
 ## Contents
